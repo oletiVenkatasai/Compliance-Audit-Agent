@@ -1,0 +1,31 @@
+# Environment variables (never commit real secrets)
+.env
+.env.local
+.env.*.local
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyo
+.venv/
+venv/
+env/
+.pytest_cache/
+*.egg-info/
+
+# Local uploaded PDFs and evidence artifacts
+backend/storage/uploads/*
+!backend/storage/uploads/.gitkeep
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Logs & OS/IDE artifacts
+*.log
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

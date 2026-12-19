@@ -1,0 +1,752 @@
+"""Phase 3 and Hindsight reliability regression tests."""
+
+from datetime import date
+import threading
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, select
+from sqlalchemy.dialects.mysql import LONGTEXT
+from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+
+@compiles(LONGTEXT, "sqlite")
+def _compile_longtext_sqlite(_type, _compiler, **_kw):
+    return "TEXT"
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(PROJECT_ROOT / "backend"))
+
+from app.database import Base, get_db
+from app.main import app, memory_sync_retry_worker, reconcile_pending_memories_on_startup
+from app.models import (
+    AuditFinding,
+    AuditReport,
+    Control,
+    FindingLifecycleStatus,
+    FindingReviewStatus,
+    FindingSeverity,
+    HindsightMemoryLog,
+    MemorySyncStatus,
+    PolicyVersionStatus,
+    RemediationStatus,
+)
+from app.services import memory_sync_service
+from app.services.hindsight_service import HindsightService, hindsight_service
+from app.services.memory_sync_service import (
+    build_operation_id,
+    queue_memory_event,
+    retain_compliance_event,
+    sync_memory_log,
+)
+from app.services.redaction_service import (
+    REDACTED_PLACEHOLDER,
+    contains_sensitive_credentials,
+    redact_credentials,
+    redact_mapping,
+)
+
+
+def _make_sqlite_session_factory():
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(bind=engine)
+    return engine, sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+
+class _FakeCloudStore:
+    """In-memory Hindsight Cloud simulator tracking retains by document_id."""
+
+    def __init__(self) -> None:
+        self.documents: dict[str, list[dict]] = {}
+        self.retain_calls: list[dict] = []
+        self.recall_calls: list[dict] = []
+        self.reflect_calls: list[dict] = []
+        self.operation_retry_calls: list[str] = []
+        self.operation_statuses: dict[str, str] = {}
+        self.initial_operation_status = "completed"
+        self.hide_documents = False
+        self.fail_retain: bool = False
+
+    def retain_memory(
+        self,
+        content: str,
+        context: str | None = None,
+        metadata: dict | None = None,
+        document_id: str | None = None,
+        tags: list[str] | None = None,
+        update_mode: str | None = None,
+        retain_async: bool = False,
+        operation_id: str | None = None,
+    ):
+        safe_content = redact_credentials(content)
+        safe_context = redact_credentials(context) if context else None
+        safe_metadata = redact_mapping(metadata)
+
+        if self.fail_retain:
+            raise ConnectionError("Simulated Hindsight Cloud outage with gsk_FAKE_SECRET_123456")
+
+        call = {
+            "content": safe_content,
+            "context": safe_context,
+            "metadata": safe_metadata,
+            "document_id": document_id,
+            "tags": tags,
+            "update_mode": update_mode,
+            "retain_async": retain_async,
+            "operation_id": operation_id,
+        }
+        self.retain_calls.append(call)
+        doc_key = document_id or f"anon-{len(self.retain_calls)}"
+        if retain_async and operation_id:
+            if operation_id not in self.operation_statuses:
+                self.operation_statuses[operation_id] = self.initial_operation_status
+                self.documents[doc_key] = [call]
+            return {"success": True, "operation_id": operation_id}
+        if update_mode == "replace" or doc_key not in self.documents:
+            self.documents[doc_key] = [call]
+        else:
+            self.documents[doc_key].append(call)
+        return {"success": True, "document_id": doc_key}
+
+    def document_exists(self, document_id: str) -> bool:
+        if self.fail_retain:
+            raise ConnectionError("Simulated Hindsight Cloud outage")
+        if self.hide_documents:
+            return False
+        return document_id in self.documents
+
+    def get_operation_status(self, operation_id: str):
+        return SimpleNamespace(status=self.operation_statuses[operation_id])
+
+    def retry_operation(self, operation_id: str):
+        self.operation_retry_calls.append(operation_id)
+        self.operation_statuses[operation_id] = "pending"
+        return {"success": True, "operation_id": operation_id}
+
+    def recall_memory(self, query: str, max_tokens: int = 4096, budget: str = "mid", tags=None):
+        safe_query = redact_credentials(query)
+        self.recall_calls.append({
+            "query": safe_query,
+            "max_tokens": max_tokens,
+            "budget": budget,
+            "tags": tags,
+        })
+        return {"results": [{"text": doc[0]["content"], "document_id": k} for k, doc in self.documents.items()]}
+
+    def reflect_memory(self, query: str, context: str | None = None):
+        safe_query = redact_credentials(query)
+        safe_context = redact_credentials(context) if context else None
+        self.reflect_calls.append({"query": safe_query, "context": safe_context})
+        return {"text": f"Reflected across {len(self.documents)} memory document(s).", "based_on": []}
+
+
+def _install_fake_cloud(monkeypatch, store: _FakeCloudStore) -> None:
+    monkeypatch.setattr(type(hindsight_service), "is_configured", property(lambda _self: True))
+    monkeypatch.setattr(hindsight_service, "retain_memory", store.retain_memory)
+    monkeypatch.setattr(hindsight_service, "document_exists", store.document_exists)
+    monkeypatch.setattr(hindsight_service, "get_operation_status", store.get_operation_status)
+    monkeypatch.setattr(hindsight_service, "retry_operation", store.retry_operation)
+    monkeypatch.setattr(hindsight_service, "recall_memory", store.recall_memory)
+    monkeypatch.setattr(hindsight_service, "reflect_memory", store.reflect_memory)
+
+
+def test_openapi_exposes_phase3_routes():
+    paths = app.openapi()["paths"]
+    for expected in (
+        "/api/policies",
+        "/api/policies/{policy_id}/versions",
+        "/api/policies/{policy_id}/compare",
+        "/api/policies/{policy_id}/versions/{version_id}/approve",
+        "/api/remediations",
+        "/api/remediations/{task_id}/complete",
+        "/api/memory/retain",
+        "/api/memory/recall",
+        "/api/memory/reflect",
+        "/api/memory/logs",
+        "/api/memory/retry-pending",
+    ):
+        assert expected in paths, f"Missing route: {expected}"
+
+
+def test_credential_redaction_scrubs_secrets_and_metadata():
+    raw = (
+        "GROQ_API_KEY=gsk_test_999999999999 "
+        "HINDSIGHT_API_KEY=hsk_live_secretvalue123 "
+        "mysql+pymysql://root:SuperSecretPass99@localhost:3306/db "
+        "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9 "
+        'password="multi word secret pass" '
+        "-----BEGIN RSA PRIVATE KEY-----\nMIIBOgIBAAJ\n-----END RSA PRIVATE KEY-----"
+    )
+    redacted = redact_credentials(raw)
+    assert "gsk_test_999999999999" not in redacted
+    assert "hsk_live_secretvalue123" not in redacted
+    assert "SuperSecretPass99" not in redacted
+    assert "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9" not in redacted
+    assert "multi word secret pass" not in redacted
+    assert "MIIBOgIBAAJ" not in redacted
+    assert REDACTED_PLACEHOLDER in redacted
+    assert contains_sensitive_credentials(raw) is True
+    assert contains_sensitive_credentials(redacted) is False
+
+    meta = redact_mapping({"api_key": "secret_val", "owner": "SecOps", "notes": "token=sk-proj-abcdef12345678"})
+    assert meta == {
+        "api_key": REDACTED_PLACEHOLDER,
+        "owner": "SecOps",
+        "notes": f"token={REDACTED_PLACEHOLDER}",
+    }
+
+
+def test_credential_redaction_covers_hindsight_tags_and_persisted_event_identifiers(monkeypatch):
+    _engine, SessionFactory = _make_sqlite_session_factory()
+    store = _FakeCloudStore()
+    _install_fake_cloud(monkeypatch, store)
+    secret_tag = "gsk_tagsecret_1234567890"
+    secret_action = "token=sk-proj-actionsecret123456"
+
+    with SessionFactory() as db:
+        log, _ = queue_memory_event(
+            db,
+            entity_type="audit_finding",
+            entity_id=80,
+            action=secret_action,
+            content="Approved finding with safe evidence.",
+            tags=[secret_tag],
+        )
+        assert secret_action not in log.event_key
+        assert "actionsecret123456" not in log.document_id
+        assert secret_tag not in (log.payload_tags or "")
+        assert secret_action not in (log.entity_type or "")
+        synced, outcome = sync_memory_log(db, log)
+        assert outcome == "synced"
+        assert synced.sync_status == MemorySyncStatus.SYNCED
+
+    assert secret_tag not in store.retain_calls[0]["tags"]
+    assert REDACTED_PLACEHOLDER in store.retain_calls[0]["tags"][0]
+
+    captured_recall: dict = {}
+
+    class _FakeClient:
+        def recall(self, **kwargs):
+            captured_recall.update(kwargs)
+            return {"results": []}
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(hindsight_service, "_get_client", lambda: _FakeClient())
+    HindsightService.recall_memory(
+        hindsight_service,
+        query="Find approved findings",
+        tags=[secret_tag],
+    )
+    assert secret_tag not in captured_recall["tags"]
+    assert REDACTED_PLACEHOLDER in captured_recall["tags"][0]
+
+
+def test_memory_sync_retry_worker_retries_while_application_remains_running(monkeypatch):
+    stop_event = threading.Event()
+    attempts: list[str] = []
+
+    def run_reconciliation():
+        attempts.append("attempt")
+        if len(attempts) == 2:
+            stop_event.set()
+
+    monkeypatch.setattr("app.main.reconcile_pending_memories_on_startup", run_reconciliation)
+    memory_sync_retry_worker(stop_event, interval_seconds=0)
+
+    assert len(attempts) == 2
+
+
+def test_policy_version_comparison_and_approval_flow(monkeypatch):
+    _engine, SessionFactory = _make_sqlite_session_factory()
+    store = _FakeCloudStore()
+    _install_fake_cloud(monkeypatch, store)
+
+    def override_db():
+        db = SessionFactory()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_db
+    try:
+        client = TestClient(app)
+        p_resp = client.post(
+            "/api/policies",
+            json={"policy_code": "POL-ACC-01", "title": "Access Policy", "owner": "CISO"},
+        )
+        assert p_resp.status_code == 201
+        policy_id = p_resp.json()["id"]
+
+        v1 = client.post(
+            f"/api/policies/{policy_id}/versions",
+            json={"version_number": "1.0", "extracted_text": "Line 1: Review access quarterly."},
+        )
+        assert v1.status_code == 201
+        v1_id = v1.json()["id"]
+
+        app1 = client.post(
+            f"/api/policies/{policy_id}/versions/{v1_id}/approve",
+            json={"approved_by": "Compliance Lead", "effective_date": "2026-01-01"},
+        )
+        assert app1.status_code == 200
+        assert app1.json()["approved_version"]["review_status"] == PolicyVersionStatus.APPROVED.value
+
+        v2 = client.post(
+            f"/api/policies/{policy_id}/versions",
+            json={
+                "version_number": "2.0",
+                "extracted_text": "Line 1: Review access quarterly.\nLine 2: Waivers require VP sign-off.",
+            },
+        )
+        assert v2.status_code == 201
+        v2_id = v2.json()["id"]
+        assert "+1 line(s) added" in (v2.json()["diff_summary"] or "")
+
+        cmp_resp = client.get(
+            f"/api/policies/{policy_id}/compare",
+            params={"from_version_id": v1_id, "to_version_id": v2_id},
+        )
+        assert cmp_resp.status_code == 200
+        cmp_data = cmp_resp.json()
+        assert cmp_data["added_lines"] == 1
+        assert cmp_data["removed_lines"] == 0
+        assert "Waivers require VP sign-off." in cmp_data["unified_diff"]
+
+        app2 = client.post(
+            f"/api/policies/{policy_id}/versions/{v2_id}/approve",
+            json={"approved_by": "VP Security", "approval_notes": "Approved with GROQ_API_KEY=gsk_1234567890"},
+        )
+        assert app2.status_code == 200
+        assert app2.json()["policy"]["current_version_id"] == v2_id
+        assert app2.json()["memory_sync_status"] == MemorySyncStatus.SYNCED.value
+
+        versions = client.get(f"/api/policies/{policy_id}/versions").json()
+        statuses = {v["version_number"]: v["review_status"] for v in versions}
+        assert statuses["1.0"] == PolicyVersionStatus.SUPERSEDED.value
+        assert statuses["2.0"] == PolicyVersionStatus.APPROVED.value
+
+        # Verify credential redaction in Cloud memory
+        assert len(store.retain_calls) == 2
+        assert "gsk_1234567890" not in store.retain_calls[-1]["content"]
+        assert REDACTED_PLACEHOLDER in store.retain_calls[-1]["content"]
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_remediation_completion_is_idempotent_and_retains_once(monkeypatch):
+    _engine, SessionFactory = _make_sqlite_session_factory()
+    store = _FakeCloudStore()
+    _install_fake_cloud(monkeypatch, store)
+
+    with SessionFactory() as db:
+        report = AuditReport(title="Q4 Audit", auditor_name="Auditor", audit_date=date(2026, 12, 1))
+        db.add(report)
+        db.flush()
+        finding = AuditFinding(
+            audit_report_id=report.id,
+            finding_code="FND-100",
+            title="Missing MFA",
+            description="Admin account lacked MFA.",
+            severity=FindingSeverity.HIGH,
+            review_status=FindingReviewStatus.VALIDATED,
+            status=FindingLifecycleStatus.OPEN,
+        )
+        db.add(finding)
+        db.commit()
+        finding_id = finding.id
+
+    def override_db():
+        db = SessionFactory()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_db
+    try:
+        client = TestClient(app)
+        rem_resp = client.post(
+            "/api/remediations",
+            json={
+                "finding_id": finding_id,
+                "title": "Enforce MFA",
+                "action_plan": "Enable hardware MFA for all admin users.",
+                "assignee": "IAM Team",
+            },
+        )
+        assert rem_resp.status_code == 201
+        task_id = rem_resp.json()["id"]
+
+        first_complete = client.post(
+            f"/api/remediations/{task_id}/complete",
+            json={"completed_by": "IAM Lead", "completion_notes": "Enabled and verified."},
+        )
+        assert first_complete.status_code == 200
+        first_body = first_complete.json()
+        assert first_body["already_completed"] is False
+        assert first_body["remediation"]["status"] == RemediationStatus.COMPLETED.value
+        assert first_body["memory_sync_status"] == MemorySyncStatus.SYNCED.value
+        completed_at = first_body["remediation"]["completed_at"]
+
+        second_complete = client.post(
+            f"/api/remediations/{task_id}/complete",
+            json={"completed_by": "IAM Lead", "completion_notes": "Duplicate click."},
+        )
+        assert second_complete.status_code == 200
+        second_body = second_complete.json()
+        assert second_body["already_completed"] is True
+        assert second_body["remediation"]["completed_at"] == completed_at
+        assert len(store.retain_calls) == 1
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_cloud_success_local_log_failure_reproduces_and_reconciles_without_duplicates(monkeypatch):
+    """Reproduce Cloud Retain succeeding while post-retain local MySQL commit fails,
+    then verify reconciliation recovers to SYNCED without re-calling Cloud Retain.
+    """
+    _engine, SessionFactory = _make_sqlite_session_factory()
+    store = _FakeCloudStore()
+    _install_fake_cloud(monkeypatch, store)
+
+    with SessionFactory() as db:
+        log, existed = queue_memory_event(
+            db,
+            entity_type="audit_finding",
+            entity_id=77,
+            action="validated",
+            content="Validated finding FND-077: Rotate token=sk-proj-secretvalue987654",
+            context="audit_finding_validation:FND-077",
+            metadata={"finding_code": "FND-077"},
+            tags=["audit_finding"],
+        )
+        assert existed is False
+        assert log.sync_status == MemorySyncStatus.PENDING
+        doc_id = log.document_id
+
+        # Simulate local MySQL commit failure right after Cloud Retain succeeds
+        real_commit = db.commit
+        commit_calls = {"count": 0}
+
+        def failing_post_cloud_commit():
+            commit_calls["count"] += 1
+            if commit_calls["count"] == 2:
+                raise RuntimeError("Simulated MySQL lock timeout on status update")
+            real_commit()
+
+        monkeypatch.setattr(db, "commit", failing_post_cloud_commit)
+        updated, outcome = sync_memory_log(db, log)
+        monkeypatch.setattr(db, "commit", real_commit)
+
+        assert commit_calls["count"] == 2
+        assert outcome == "local_commit_failed"
+        assert updated.sync_status == MemorySyncStatus.PENDING
+        # Cloud DID receive the single retain call (with redacted secret)
+        assert len(store.retain_calls) == 1
+        assert store.retain_calls[0]["retain_async"] is True
+        assert store.retain_calls[0]["operation_id"] == build_operation_id(
+            log.bank_id, log.event_key
+        )
+        assert doc_id in store.documents
+        assert "sk-proj-secretvalue987654" not in store.documents[doc_id][0]["content"]
+
+    # Simulate application startup using its recovery entry point and a fresh session.
+    monkeypatch.setattr("app.main.SessionLocal", SessionFactory)
+    summary = reconcile_pending_memories_on_startup()
+    assert summary == {"processed": 1, "reconciled": 1, "synced": 0, "failed": 0, "skipped": 0}
+
+    # Crucial: Cloud retain was NOT called a second time!
+    assert len(store.retain_calls) == 1
+    assert len(store.documents[doc_id]) == 1
+
+    with SessionFactory() as restarted_db:
+        persisted = restarted_db.scalar(
+            select(HindsightMemoryLog).where(HindsightMemoryLog.document_id == doc_id)
+        )
+        assert persisted is not None
+        assert persisted.sync_status == MemorySyncStatus.SYNCED
+        assert persisted.retained_at is not None
+
+        # Calling retain_compliance_event again for the same event must be a no-op
+        noop_log = retain_compliance_event(
+            restarted_db,
+            entity_type="audit_finding",
+            entity_id=77,
+            action="validated",
+            content="Duplicate attempt",
+        )
+        assert noop_log.id == persisted.id
+        assert len(store.retain_calls) == 1
+
+
+def test_async_retry_reuses_operation_id_when_cloud_document_is_not_visible(monkeypatch):
+    _engine, SessionFactory = _make_sqlite_session_factory()
+    store = _FakeCloudStore()
+    store.initial_operation_status = "processing"
+    store.hide_documents = True
+    _install_fake_cloud(monkeypatch, store)
+
+    with SessionFactory() as db:
+        log, _ = queue_memory_event(
+            db,
+            entity_type="audit_finding",
+            entity_id=78,
+            action="validated",
+            content="Validated finding FND-078.",
+        )
+        log, outcome = sync_memory_log(db, log)
+        assert outcome == "pending_operation"
+        assert log.sync_status == MemorySyncStatus.PENDING
+        operation_id = log.operation_id
+        doc_id = log.document_id
+        assert len(store.retain_calls) == 1
+
+        # A retry cannot discover the Cloud document yet, so it resubmits the same
+        # async operation ID; Hindsight deduplicates it instead of creating a memory.
+        store.operation_statuses[operation_id] = "completed"
+        log, outcome = sync_memory_log(db, log, check_cloud_first=True)
+        assert outcome == "synced"
+        assert log.sync_status == MemorySyncStatus.SYNCED
+
+        assert len(store.retain_calls) == 2
+        assert [call["operation_id"] for call in store.retain_calls] == [
+            operation_id,
+            operation_id,
+        ]
+        assert all(call["retain_async"] for call in store.retain_calls)
+        assert len(store.documents[doc_id]) == 1
+
+
+def test_failed_async_operation_uses_cloud_retry_endpoint(monkeypatch):
+    _engine, SessionFactory = _make_sqlite_session_factory()
+    store = _FakeCloudStore()
+    store.initial_operation_status = "failed"
+    store.hide_documents = True
+    _install_fake_cloud(monkeypatch, store)
+
+    with SessionFactory() as db:
+        log, _ = queue_memory_event(
+            db,
+            entity_type="audit_finding",
+            entity_id=79,
+            action="validated",
+            content="Validated finding FND-079.",
+        )
+        log, outcome = sync_memory_log(db, log)
+        operation_id = log.operation_id
+        doc_id = log.document_id
+
+        assert outcome == "pending_operation"
+        assert store.operation_retry_calls == [operation_id]
+        assert store.operation_statuses[operation_id] == "pending"
+
+        store.operation_statuses[operation_id] = "completed"
+        log, outcome = sync_memory_log(db, log, check_cloud_first=True)
+        assert outcome == "synced"
+        assert log.sync_status == MemorySyncStatus.SYNCED
+        assert len(store.retain_calls) == 2
+        assert all(call["operation_id"] == operation_id for call in store.retain_calls)
+        assert len(store.documents[doc_id]) == 1
+
+
+def test_hindsight_outage_never_blocks_compliance_and_recovers_after_restart(monkeypatch):
+    _engine, SessionFactory = _make_sqlite_session_factory()
+    store = _FakeCloudStore()
+    store.fail_retain = True
+    _install_fake_cloud(monkeypatch, store)
+
+    with SessionFactory() as db:
+        report = AuditReport(title="Outage Audit", auditor_name="QA", audit_date=date(2026, 12, 2))
+        db.add(report)
+        db.flush()
+        finding = AuditFinding(
+            audit_report_id=report.id,
+            finding_code="FND-OUTAGE",
+            title="Unencrypted backup",
+            description="Backup lacked KMS encryption.",
+            severity=FindingSeverity.CRITICAL,
+            extracted_by_ai=True,
+            review_status=FindingReviewStatus.PENDING_REVIEW,
+        )
+        control = Control(
+            control_code="CTRL-ENC-01",
+            name="Backup Encryption",
+            description="Encrypt backups.",
+            owner="Infra",
+        )
+        db.add_all([finding, control])
+        db.commit()
+        finding_id = finding.id
+        control_id = control.id
+
+    def override_db():
+        db = SessionFactory()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_db
+    try:
+        client = TestClient(app)
+
+        # Compliance workflows must succeed even while Hindsight Cloud is down
+        decide_resp = client.post(
+            f"/api/review/findings/{finding_id}/decision",
+            json={"decision": "VALIDATED", "validated_by": "Compliance Officer"},
+        )
+        assert decide_resp.status_code == 200
+        assert decide_resp.json()["review_status"] == FindingReviewStatus.VALIDATED.value
+
+        test_resp = client.post(
+            f"/api/controls/{control_id}/tests",
+            json={
+                "tested_by": "SecOps",
+                "test_date": "2026-12-02",
+                "result": "FAIL",
+                "notes": "Key check failed",
+            },
+        )
+        assert test_resp.status_code == 201
+
+        logs_resp = client.get("/api/memory/logs", params={"sync_status": "FAILED"})
+        assert logs_resp.status_code == 200
+        failed_logs = logs_resp.json()
+        assert len(failed_logs) == 2
+        for entry in failed_logs:
+            assert entry["retry_count"] == 1
+            assert entry["next_retry_at"] is not None
+            assert "gsk_FAKE_SECRET_123456" not in (entry["last_error"] or "")
+            assert REDACTED_PLACEHOLDER in (entry["last_error"] or "")
+
+        # Cloud recovers; simulate restart retry via /api/memory/retry-pending
+        store.fail_retain = False
+        retry_resp = client.post("/api/memory/retry-pending", params={"include_future_backoff": True})
+        assert retry_resp.status_code == 200
+        assert retry_resp.json() == {
+            "processed": 2,
+            "reconciled": 0,
+            "synced": 2,
+            "failed": 0,
+            "skipped": 0,
+        }
+
+        # Verify Recall & Reflect work and respect redaction
+        recall_resp = client.post(
+            "/api/memory/recall",
+            json={"query": "Unencrypted backup PASSWORD=mysecret"},
+        )
+        assert recall_resp.status_code == 200
+        assert len(recall_resp.json()["results"]) == 2
+        assert "mysecret" not in store.recall_calls[0]["query"]
+
+        reflect_resp = client.post(
+            "/api/memory/reflect",
+            json={"query": "Summarize recurring encryption findings"},
+        )
+        assert reflect_resp.status_code == 200
+        assert "2 memory document(s)" in reflect_resp.json()["text"]
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_rejected_finding_is_not_retained_to_hindsight(monkeypatch):
+    _engine, SessionFactory = _make_sqlite_session_factory()
+    store = _FakeCloudStore()
+    _install_fake_cloud(monkeypatch, store)
+
+    with SessionFactory() as db:
+        report = AuditReport(title="Reject Audit", auditor_name="QA", audit_date=date(2026, 12, 3))
+        db.add(report)
+        db.flush()
+        finding = AuditFinding(
+            audit_report_id=report.id,
+            finding_code="FND-REJECT",
+            title="False positive",
+            description="Not an actual gap.",
+            severity=FindingSeverity.LOW,
+            extracted_by_ai=True,
+            review_status=FindingReviewStatus.PENDING_REVIEW,
+        )
+        db.add(finding)
+        db.commit()
+        finding_id = finding.id
+
+    def override_db():
+        db = SessionFactory()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_db
+    try:
+        client = TestClient(app)
+        resp = client.post(
+            f"/api/review/findings/{finding_id}/decision",
+            json={"decision": "REJECTED", "validated_by": "Reviewer"},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["review_status"] == FindingReviewStatus.REJECTED.value
+        assert len(store.retain_calls) == 0
+        assert client.get("/api/memory/logs").json() == []
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_hindsight_service_enforces_redaction_and_replace_mode(monkeypatch):
+    captured: list[dict] = []
+
+    class _FakeClient:
+        def retain(self, **kwargs):
+            captured.append(("retain", kwargs))
+            return {"success": True}
+
+        def recall(self, **kwargs):
+            captured.append(("recall", kwargs))
+            return {"results": []}
+
+        def reflect(self, **kwargs):
+            captured.append(("reflect", kwargs))
+            return {"text": "ok", "based_on": []}
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(type(hindsight_service), "is_configured", property(lambda _self: True))
+    monkeypatch.setattr(hindsight_service, "_get_client", lambda: _FakeClient())
+
+    hindsight_service.retain_memory(
+        content="Control note with HINDSIGHT_API_KEY=hsk_secret_abcdef",
+        context="ctx MYSQL_PASSWORD=pw123",
+        metadata={"api_key": "secret_xyz", "control": "CTRL-1"},
+        document_id="caa-test-doc-1",
+        update_mode="replace",
+    )
+    hindsight_service.recall_memory(query="Find Bearer my_jwt_token_value")
+    hindsight_service.reflect_memory(query="Reflect", context="token=gsk_test_123456")
+
+    assert len(captured) == 3
+    _, retain_kw = captured[0]
+    assert "hsk_secret_abcdef" not in retain_kw["content"]
+    assert "pw123" not in retain_kw["context"]
+    assert retain_kw["metadata"]["api_key"] == REDACTED_PLACEHOLDER
+    assert retain_kw["document_id"] == "caa-test-doc-1"
+    assert retain_kw["update_mode"] == "replace"
+
+    _, recall_kw = captured[1]
+    assert "my_jwt_token_value" not in recall_kw["query"]
+
+    _, reflect_kw = captured[2]
+    assert "gsk_test_123456" not in reflect_kw["context"]
